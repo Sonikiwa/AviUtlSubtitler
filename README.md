@@ -1,6 +1,6 @@
 # AviUtlSubtitler
 
-[最新版をダウンロード](https://github.com/GGAkyo/AviUtlSubtitler/releases/latest/download/AviUtlSubtitler.zip)
+[最新版をダウンロード](https://github.com/Sonikiwa/AviUtlSubtitler/releases/latest/download/AviUtlSubtitler.zip)
 
 
 AviUtl2のタイムラインで選んだフレーム範囲を文字起こしし、字幕オブジェクトを直接追加します。カット済み動画をあらかじめ書き出す必要はありません。
