@@ -8,7 +8,9 @@ $root = $PSScriptRoot
 $binary = Join-Path $root 'dist\AviUtlSubtitler\AviUtlSubtitler.aux2'
 if (!(Test-Path -LiteralPath $binary)) { throw 'Build the plugin using build_plugin.cmd first.' }
 $venvPython = Join-Path $root '.venv\Scripts\python.exe'
-if (!(Test-Path -LiteralPath $venvPython)) {
+if ($SkipDependencies -and $Python) {
+    $venvPython = (Resolve-Path -LiteralPath $Python).Path
+} elseif (!(Test-Path -LiteralPath $venvPython)) {
     if (!$Python) {
         $Python = & py -3.11 -c 'import sys; print(sys.executable)'
         if ($LASTEXITCODE -ne 0 -or !$Python) { throw 'Python 3.11を導入するか、-Pythonでpython.exeの場所を指定してください。' }
@@ -33,14 +35,23 @@ if (Test-Path -LiteralPath $targetBinary) {
     Copy-Item -LiteralPath $targetBinary -Destination (Join-Path $backup 'AviUtlSubtitler.aux2')
 }
 Copy-Item -LiteralPath $binary -Destination $targetBinary -Force
-# UTF-16 preserves paths when Windows reads this INI via GetPrivateProfileStringW.
-$hints = ''
 $iniPath = Join-Path $PluginDirectory 'AviUtlSubtitler.ini'
 if (Test-Path -LiteralPath $iniPath) {
-    $hints = ([IO.File]::ReadAllLines($iniPath) | Where-Object { $_ -like 'hotwords=*' -or $_ -like 'style=*' }) -join "`r`n"
+    $lines = [IO.File]::ReadAllLines($iniPath)
+    if ($lines -notcontains '[Subtitler]') { throw 'Unknown configuration. Restore the original INI before upgrading.' }
+    Copy-Item -LiteralPath $iniPath -Destination ($iniPath + '.' + [Guid]::NewGuid().ToString('N') + '.bak')
+} else { $lines = @('[Subtitler]') }
+$inSection = $false
+$updated = foreach ($line in $lines) {
+    if ($line -match '^\s*\[') { $inSection = $line -eq '[Subtitler]' }
+    if ($inSection -and $line -match '^\s*(python|worker)\s*=') { continue }
+    $line
+    if ($line -eq '[Subtitler]') {
+        "python=$venvPython"
+        "worker=$(Join-Path $root 'bridge_worker.py')"
+    }
 }
-$ini = "[Subtitler]`r`npython=$venvPython`r`nworker=$(Join-Path $root 'bridge_worker.py')`r`n$hints`r`n"
-[IO.File]::WriteAllText((Join-Path $PluginDirectory 'AviUtlSubtitler.ini'), $ini, [Text.Encoding]::Unicode)
+[IO.File]::WriteAllLines($iniPath,[string[]]$updated,[Text.Encoding]::Unicode)
 Copy-Item -LiteralPath (Join-Path $root 'tools\sdk\license.txt') -Destination (Join-Path $PluginDirectory 'SDK-LICENSE.txt') -Force
 Write-Host "Installed: $PluginDirectory"
-Write-Host 'Restart AviUtl2, then open AviUtlSubtitler from its window menu.'
+Write-Host 'Restart AviUtl2, then open Subtitler 2 from its window menu.'

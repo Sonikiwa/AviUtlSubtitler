@@ -11,6 +11,7 @@
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
+#include <map>
 #include <memory>
 #include <sstream>
 #include <string>
@@ -18,6 +19,9 @@
 #include "plugin2.h"
 #include "config2.h"
 #include "SubtitleStyle.h"
+#include "source.h"
+#include <bcrypt.h>
+#pragma comment(lib,"bcrypt.lib")
 
 namespace fs = std::filesystem;
 static EDIT_HANDLE* editor;
@@ -38,6 +42,9 @@ struct Job {
     EDIT_INFO info{};
     int next, end;
     fs::path folder;
+    source::File media;
+    long long offset=0;
+    fs::path published;
     FILE* wav = nullptr;
     uint32_t bytes = 0;
     HANDLE process = nullptr, process_job = nullptr;
@@ -66,7 +73,7 @@ static std::wstring control_text(HWND control) {
 }
 static void status(const std::wstring& text) { SetWindowTextW(status_label, text.c_str()); }
 static void finish(const std::wstring& text) {
-    if (job) last_folder = job->folder;
+    if (job) last_folder = job->published.empty()?job->folder:job->published;
     job.reset();
     KillTimer(panel, 1);
     EnableWindow(run_button, TRUE);
@@ -308,6 +315,64 @@ static void launch_worker() {
 }
 struct Caption { int start, end; std::string text; };
 struct Insert { std::vector<Caption> captions; int layer = -1, count = 0; std::wstring error; };
+static void identify_media(void* param, EDIT_SECTION* section) {
+    auto& task=*static_cast<Job*>(param);
+    source::Scan scan;
+    scan.info=task.info;
+    scan.first=task.next;scan.last=task.end;
+    source::collect(&scan,section);
+    source::File file;
+    if(source::aligned(scan,file,task.offset))task.media=file;
+}
+
+static bool write_link(const fs::path& tsv) {
+    std::ifstream input(tsv,std::ios::binary);
+    std::string bytes((std::istreambuf_iterator<char>(input)),{});
+    unsigned char hash[32]{};
+    if(bytes.empty()||bytes.size()>100000000 ||
+        BCryptHash(BCRYPT_SHA256_ALG_HANDLE,nullptr,0,reinterpret_cast<PUCHAR>(bytes.data()),
+                   static_cast<ULONG>(bytes.size()),hash,32)<0)return false;
+    std::ostringstream info;
+    info<<"AviUtlCut1\n"<<job->media.path.u8string()<<'\n'<<job->media.size<<'\n'<<job->media.stamp<<'\n'
+        <<job->info.rate<<'\n'<<job->info.scale<<'\n'<<job->info.select_range_start<<'\n'
+        <<job->end<<'\n'<<job->offset<<'\n';
+    for(auto x:hash)info<<"0123456789abcdef"[x>>4]<<"0123456789abcdef"[x&15];
+    auto text=info.str();
+    auto path=tsv.native()+L".cutlink";
+    auto h=CreateFileW(path.c_str(),GENERIC_WRITE,0,nullptr,CREATE_NEW,FILE_ATTRIBUTE_NORMAL,nullptr);
+    if(h==INVALID_HANDLE_VALUE)return false;
+    DWORD written=0;
+    bool ok=WriteFile(h,text.data(),static_cast<DWORD>(text.size()),&written,nullptr)&&written==text.size()&&FlushFileBuffers(h);
+    CloseHandle(h);
+    if(!ok)DeleteFileW(path.c_str());
+    return ok;
+}
+static std::wstring save_caption_log() {
+    auto tsv=job->folder/L"captions.tsv";
+    source::File now;
+    if(!now.load(job->media.path)||!(now==job->media))job->media={};
+    auto base=caption_logs::archive_root();
+    auto archived=base/job->folder.filename()/L"captions.tsv";
+    bool saved=caption_logs::archive(tsv,base);
+    bool linked=saved&&write_link(archived);
+    std::wstring note;
+    if(saved)job->published=archived.parent_path();
+    if(!job->media.path.empty()&&caption_logs::sidecar(tsv,job->media.path)){
+        auto path=job->media.path.native()+L".subtitler-"+job->folder.filename().native()+L".tsv";
+        bool side=write_link(path);
+        if(!saved)job->published=job->media.path.parent_path();
+        return note+std::wstring(L" TSVは元素材の隣に履歴保存：")+path+((side||linked)?L"":L"（対応情報なし）");
+    }
+    return note+std::wstring(job->media.path.empty()?L" 素材を1件に特定できません。":L" 素材の隣に保存できません。")
+        +(saved?L" TSVは履歴保存：":L" 永続保存失敗。TSVは一時保存のみ：")+(saved?archived:tsv).native()
+        +(!linked&&saved?L"（対応情報なし）":L"");
+}
+
+static fs::path log_folder() {
+    if (!last_folder.empty() && caption_logs::plain_path(last_folder)) return last_folder;
+    return caption_logs::latest_caption_log(caption_logs::archive_root(), caption_logs::temporary_root());
+}
+
 static void insert_captions(void* param, EDIT_SECTION* section) {
     auto& result = *static_cast<Insert*>(param);
     if (!unchanged()) { result.error = L"編集内容が変わったため追加しませんでした。再実行してください。"; return; }
@@ -390,12 +455,14 @@ static void collect_result() {
         result.captions.push_back(std::move(caption));
     }
     if (result.captions.empty()) { finish(L"選択範囲に発話が見つかりませんでした。"); return; }
+    stream.close();
+    const auto saved = save_caption_log();
     if (!editor->call_edit_section_param(&result, insert_captions)) {
-        finish(L"編集中のため追加できません。結果はログフォルダーのcaptions.objectに保存しています。"); return;
+        finish(L"編集中のため字幕を追加できません。" + saved); return;
     }
-    if (!result.error.empty()) { finish(result.error); return; }
+    if (!result.error.empty()) { finish(result.error + saved); return; }
     finish(std::to_wstring(result.count) + L"件の字幕をレイヤー " + std::to_wstring(result.layer + 1)
-        + L" に追加しました（Undoで一括取消できます）。");
+        + L" に追加しました（Undoで一括取消できます）。" + saved);
 }
 static void start() {
     if (job) return;
@@ -428,12 +495,19 @@ static void start() {
     next->recover_speech = SendMessageW(recovery_box, BM_GETCHECK, 0, 0) == BST_CHECKED;
     auto ini = plugin_directory() / L"AviUtlSubtitler.ini";
     WritePrivateProfileStringW(L"Subtitler", L"hotwords", next->hotwords.c_str(), ini.c_str());
+
     if (next->model.empty()) { status(L"モデルを選択してください。"); return; }
-    wchar_t temp[32768]{};
-    GetTempPathW(32768, temp);
-    next->folder = fs::path(temp) / L"AviUtlSubtitler" /
-        (std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(GetTickCount64()) + L"-" + std::to_wstring(serial));
-    fs::create_directories(next->folder);
+    if (editor->call_read_section_param && !editor->call_read_section_param(next.get(), identify_media))
+        next->media={};
+    const auto temp = caption_logs::temporary_root();
+    if (temp.empty()) { status(L"一時フォルダーを取得できません。"); return; }
+    fs::create_directories(temp);
+    FILETIME now{};
+    GetSystemTimeAsFileTime(&now);
+    const auto stamp = (static_cast<uint64_t>(now.dwHighDateTime) << 32) | now.dwLowDateTime;
+    next->folder = temp / (std::to_wstring(GetCurrentProcessId()) + L"-" +
+        std::to_wstring(stamp) + L"-" + std::to_wstring(serial));
+    if (!fs::create_directory(next->folder)) { status(L"新しいログフォルダーを作れません。"); return; }
     _wfopen_s(&next->wav, (next->folder / L"audio.wav").c_str(), L"wb");
     if (!next->wav) { status(L"一時フォルダーに書き込めません。"); return; }
     wav_header(next->wav, next->info.sample_rate, 0);
@@ -470,9 +544,13 @@ static LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LP
             switch (LOWORD(wparam)) {
             case 101: start(); break;
             case 102: finish(L"キャンセルしました。"); break;
-            case 103:
-                if (!last_folder.empty()) ShellExecuteW(window, L"open", last_folder.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+            case 103: {
+                const auto folder = log_folder();
+                if (folder.empty()) status(L"文字起こしのログが見つかりません。");
+                else if (reinterpret_cast<INT_PTR>(ShellExecuteW(window, L"open", folder.c_str(),
+                    nullptr, nullptr, SW_SHOWNORMAL)) <= 32) status(L"ログフォルダーを開けません。");
                 break;
+            }
             case 104:
                 if (HIWORD(wparam) == CBN_SELCHANGE) remember_style();
                 break;
@@ -497,7 +575,7 @@ static LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LP
 }
 extern "C" __declspec(dllexport) DWORD RequiredVersion() { return 2011100; }
 extern "C" __declspec(dllexport) COMMON_PLUGIN_TABLE* GetCommonPluginTable() {
-    static COMMON_PLUGIN_TABLE table{L"AviUtlSubtitler", L"AviUtlSubtitler 2.3.1 / 終了時の待機停止を修正"};
+    static COMMON_PLUGIN_TABLE table{L"Subtitler 2", L"Subtitler 2.4.0"};
     return &table;
 }
 extern "C" __declspec(dllexport) void RegisterPlugin(HOST_APP_TABLE* host) {
@@ -509,7 +587,7 @@ extern "C" __declspec(dllexport) void RegisterPlugin(HOST_APP_TABLE* host) {
     klass.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_WINDOW + 1);
     klass.hCursor = LoadCursorW(nullptr, IDC_ARROW);
     if (!RegisterClassExW(&klass)) return;
-    panel = CreateWindowExW(0, klass.lpszClassName, L"AviUtlSubtitler", WS_POPUP,
+    panel = CreateWindowExW(0, klass.lpszClassName, L"Subtitler 2", WS_POPUP,
         0, 0, 640, 365, nullptr, nullptr, instance, nullptr);
     if (!panel) return;
     auto control = [](LPCWSTR type, LPCWSTR text, DWORD style, int x, int y, int width, int height, int id) {
@@ -518,7 +596,7 @@ extern "C" __declspec(dllexport) void RegisterPlugin(HOST_APP_TABLE* host) {
         SendMessageW(c, WM_SETFONT, reinterpret_cast<WPARAM>(GetStockObject(DEFAULT_GUI_FONT)), TRUE);
         return c;
     };
-    control(L"STATIC", L"タイムラインのフレーム範囲を選んで実行してください。", 0, 12, 12, 580, 22, 0);
+
     control(L"STATIC", L"モデル", 0, 12, 45, 55, 22, 0);
     model_box = control(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL, 70, 40, 160, 200, 0);
     for (auto text : {L"large-v3", L"medium", L"small", L"base", L"tiny"}) SendMessageW(model_box, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(text));
@@ -549,8 +627,8 @@ extern "C" __declspec(dllexport) void RegisterPlugin(HOST_APP_TABLE* host) {
     cancel_button = control(L"BUTTON", L"キャンセル", BS_PUSHBUTTON, 225, 217, 100, 28, 102);
     control(L"BUTTON", L"ログを開く", BS_PUSHBUTTON, 340, 217, 110, 28, 103);
     EnableWindow(cancel_button, FALSE);
-    status_label = control(L"STATIC", L"テキストの見た目を「選択中から保存」でプリセットにできます。選択中のプリセットを次の字幕に適用します。", 0, 12, 255, 610, 95, 0);
-    host->register_window_client(L"AviUtlSubtitler", panel);
+    status_label = control(L"STATIC", L"範囲を選んで文字起こしします。用語ヒントには人名や専門用語を入力できます。", 0, 12, 255, 610, 95, 0);
+    host->register_window_client(L"Subtitler 2", panel);
     host->register_event_listener(EVENT_TYPE::UPDATE_OBJECT, nullptr, [](void*) { ++revision; });
     host->register_event_listener(EVENT_TYPE::CHANGE_EDIT_SCENE, nullptr, [](void*) { ++revision; });
     host->register_project_load_handler([](PROJECT_FILE*) { ++revision; });
@@ -559,6 +637,7 @@ extern "C" __declspec(dllexport) void UninitializePlugin() {
     shutting_down.store(true, std::memory_order_release);
     if (panel) {
         KillTimer(panel, 1);
+        KillTimer(panel, 3);
         job.reset();
         // Host teardown has stopped the rendering/event services. Scheduling a
         // wait through EDIT_HANDLE here waits on a service that cannot answer,
